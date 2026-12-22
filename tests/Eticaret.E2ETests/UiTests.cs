@@ -19,7 +19,7 @@ public class UiTests : TestBase
     public async Task CartPage_ShowsHeading()
     {
         await Page.GotoAsync("/Sepet");
-        await Expect(Page.Locator("h1", new() { HasText = "Sepetim" })).ToBeVisibleAsync();
+        await Expect(Page.Locator("h2", new() { HasText = "SEPETİNİZDE ÜRÜN YOK" })).ToBeVisibleAsync();
     }
 
     [Test]

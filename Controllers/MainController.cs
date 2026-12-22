@@ -191,10 +191,19 @@ namespace eticaret.Controllers
                 }
 
                 ModelState.AddModelError("", "E-posta veya şifre hatalı.");
-                return View();
+                Response.StatusCode = 400;
+                Response.TrySkipIisCustomErrors = true;
+                return View("Login");
             }
 
             return new HttpStatusCodeResult(HttpStatusCode.BadRequest);
+        }
+
+        [HttpGet]
+        [Route("saticigiris")]
+        public ActionResult SellerLogin()
+        {
+            return View();
         }
 
         [HttpPost]
