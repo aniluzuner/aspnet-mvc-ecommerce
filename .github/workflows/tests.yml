@@ -2,80 +2,95 @@ name: Tests
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
 
 jobs:
   e2e:
-    runs-on: windows-2022
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
+    runs-on: windows-latest
+    timeout-minutes: 15
 
-      - uses: ankane/setup-sqlserver@v1
-        with:
-          accept-eula: true
-          sqlserver-version: 2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start SQL Server LocalDB
+        shell: pwsh
+        run: |
+          sqllocaldb info MSSQLLocalDB
+          sqllocaldb start MSSQLLocalDB
+          sqlcmd -S "(localdb)\MSSQLLocalDB" -Q "SELECT @@VERSION;"
 
       - name: Restore database
-        shell: powershell
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force C:\sqltest | Out-Null
-          Copy-Item database.bak C:\sqltest\database.bak
-          icacls C:\sqltest /grant "*S-1-1-0:(OI)(CI)F" /T | Out-Null
+          $bakPath = Join-Path $PWD "database.bak"
+          $dataDir = "$env:USERPROFILE\AppData\Local\Microsoft\Microsoft SQL Server Local DB\Instances\MSSQLLocalDB"
+          if (!(Test-Path $dataDir)) { $dataDir = $env:USERPROFILE }
 
-          $conn = New-Object System.Data.SqlClient.SqlConnection "Server=localhost;User ID=SA;Password=YourStrong!Passw0rd"
-          $conn.Open()
-          $cmd = $conn.CreateCommand()
-          $cmd.CommandText = "RESTORE FILELISTONLY FROM DISK='C:\sqltest\database.bak'"
-          $table = New-Object System.Data.DataTable
-          $table.Load($cmd.ExecuteReader())
+          sqlcmd -S "(localdb)\MSSQLLocalDB" -Q "RESTORE FILELISTONLY FROM DISK = N'$bakPath'"
+          # Logical dosya adlarını otomatik bulup restore eder
+          $files = Invoke-Sqlcmd -ServerInstance "(localdb)\MSSQLLocalDB" -Query "RESTORE FILELISTONLY FROM DISK = N'$bakPath'"
+          $dataLogical = ($files | Where-Object { $_.Type -eq 'D' } | Select-Object -First 1).LogicalName
+          $logLogical  = ($files | Where-Object { $_.Type -eq 'L' } | Select-Object -First 1).LogicalName
 
-          $i = 0
-          $moves = foreach ($row in $table.Rows) {
-            $i++
-            "MOVE '$($row.LogicalName)' TO 'C:\sqltest\file$i.dat'"
-          }
-          $cmd.CommandText = "RESTORE DATABASE [e-commerce] FROM DISK='C:\sqltest\database.bak' WITH $($moves -join ', ')"
-          $cmd.ExecuteNonQuery() | Out-Null
-          $conn.Close()
+          $mdfPath = Join-Path $dataDir "e-commerce.mdf"
+          $ldfPath = Join-Path $dataDir "e-commerce_log.ldf"
+
+          $sql = @"
+          RESTORE DATABASE [e-commerce]
+          FROM DISK = N'$bakPath'
+          WITH MOVE N'$dataLogical' TO N'$mdfPath',
+               MOVE N'$logLogical' TO N'$ldfPath',
+               REPLACE;
+          "@
+          sqlcmd -S "(localdb)\MSSQLLocalDB" -Q $sql
 
       - name: Set connection string (CI only)
-        shell: powershell
+        shell: pwsh
         run: |
-          $path = Join-Path $PWD "Web.config"
-          [xml]$config = Get-Content $path -Raw -Encoding UTF8
-          $config.configuration.connectionStrings.add.connectionString = "Server=localhost;Database=e-commerce;User ID=SA;Password=YourStrong!Passw0rd"
-          $config.Save($path)
+          [xml]$webConfig = Get-Content "Web.config"
+          $conn = $webConfig.configuration.connectionStrings.add | Where-Object { $_.name -eq "e-commerce" }
+          if ($null -ne $conn) {
+            $conn.connectionString = "Data Source=(localdb)\MSSQLLocalDB;Initial Catalog=e-commerce;Integrated Security=True;MultipleActiveResultSets=True;"
+            $webConfig.Save((Join-Path $PWD "Web.config"))
+          }
 
-      - uses: microsoft/setup-msbuild@v2
-      - uses: nuget/setup-nuget@v2
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
 
-      - name: Build web app
-        run: |
-          nuget restore eticaret.sln
-          msbuild eticaret.csproj /p:Configuration=Debug
+      - name: Setup NuGet
+        uses: nuget/setup-nuget@v2
 
-      - uses: actions/setup-dotnet@v4
+      - name: Restore NuGet packages
+        run: nuget restore eticaret.sln
+
+      - name: Build solution
+        run: msbuild eticaret.sln /p:Configuration=Debug
+
+      - name: Setup .NET for tests
+        uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: '8.0.x'
 
-      - name: Build tests and install browser
+      - name: Build E2E test project
+        run: dotnet build tests/Eticaret.E2ETests/Eticaret.E2ETests.csproj
+
+      - name: Install Playwright browsers
+        shell: pwsh
+        run: pwsh tests/Eticaret.E2ETests/bin/Debug/net8.0/playwright.ps1 install chromium
+
+      - name: Start IIS Express and run tests
+        shell: pwsh
         run: |
-          dotnet build tests/Eticaret.E2ETests
-          ./tests/Eticaret.E2ETests/bin/Debug/net8.0/playwright.ps1 install chromium
-
-      - name: Run tests
-        env:
-          BASE_URL: http://localhost:58483
-        run: |
-          Start-Process "C:\Program Files\IIS Express\iisexpress.exe" -ArgumentList "/path:`"$PWD`"", "/port:58483"
-          Start-Sleep -Seconds 10
-          Invoke-WebRequest $env:BASE_URL -UseBasicParsing -TimeoutSec 120 | Out-Null
-
-          dotnet test tests/Eticaret.E2ETests --no-build --filter "TestCategory!=KnownBug"
-          $main = $LASTEXITCODE
-
-          Write-Host "--- Known bugs (failures expected) ---"
-          dotnet test tests/Eticaret.E2ETests --no-build --filter "TestCategory=KnownBug"
-          exit $main
+          $iis = "C:\Program Files\IIS Express\iisexpress.exe"
+          $sitePath = (Resolve-Path ".").Path
+          $proc = Start-Process -FilePath $iis -ArgumentList "/path:`"$sitePath`"", "/port:5000" -PassThru
+          Start-Sleep -Seconds 5
+          try {
+            $env:BASE_URL = "http://localhost:5000"
+            dotnet test tests/Eticaret.E2ETests/Eticaret.E2ETests.csproj --no-build --logger "trx;LogFileName=test-results.trx"
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
