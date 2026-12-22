@@ -110,6 +110,17 @@ namespace eticaret.Controllers
             return diff == 0;
         }
 
+        private static HashSet<string> ParseCsvSet(string csv)
+        {
+            if (string.IsNullOrWhiteSpace(csv))
+                return new HashSet<string>();
+
+            return new HashSet<string>(
+                csv.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
+                   .Select(s => s.Trim())
+            );
+        }
+
         // GET: Main
         [Route("")]
         public ActionResult Index()
@@ -278,11 +289,14 @@ namespace eticaret.Controllers
         [Route("urun")]
         public ActionResult Product(int id)
         {
-            var Product = GetProductById(Convert.ToInt32(id));
+            var product = GetProductById(id);
+            if (product == null)
+                return HttpNotFound();
 
-            ViewBag.SellerName = db.Seller.FirstOrDefault(s => s.Id == Product.SellerID).Name;
+            var seller = db.Seller.FirstOrDefault(s => s.Id == product.SellerID);
+            ViewBag.SellerName = seller != null ? seller.Name : string.Empty;
 
-            return View(Product);
+            return View(product);
         }
 
         [HttpGet]
@@ -456,42 +470,45 @@ namespace eticaret.Controllers
             {
                 var query = db.Product.AsQueryable().ToList();
 
-                if (!string.IsNullOrEmpty(CategoryID))
+                if (!string.IsNullOrWhiteSpace(CategoryID) && int.TryParse(CategoryID, out int categoryId))
                 {
-                    query = query.Where(p => Convert.ToInt32(CategoryID) == p.CategoryID).ToList();
-                }
-                if (!string.IsNullOrEmpty(subCategoryID))
-                {
-                    query = query.Where(p => Convert.ToInt32(subCategoryID) == p.SubCategoryID).ToList();
-                }
-                if (!string.IsNullOrEmpty(Brands))
-                {
-                    query = query.Where(p => Brands.Contains(Convert.ToString(p.BrandID))).ToList();
+                    query = query.Where(p => p.CategoryID == categoryId).ToList();
                 }
 
-                if (!string.IsNullOrEmpty(MinPrice))
+                if (!string.IsNullOrWhiteSpace(subCategoryID) && int.TryParse(subCategoryID, out int subCatId))
                 {
-                    query = query.Where(p => Convert.ToInt32(MinPrice) <= p.Price).ToList();
+                    query = query.Where(p => p.SubCategoryID == subCatId).ToList();
                 }
 
-                if (!string.IsNullOrEmpty(MaxPrice))
+                var brandSet = ParseCsvSet(Brands);
+                if (brandSet.Count > 0)
                 {
-                    query = query.Where(p => Convert.ToInt32(MaxPrice) >= p.Price).ToList();
+                    query = query.Where(p => brandSet.Contains(Convert.ToString(p.BrandID))).ToList();
                 }
 
-                if (!string.IsNullOrEmpty(Rating))
+                if (!string.IsNullOrWhiteSpace(MinPrice) && decimal.TryParse(MinPrice, out decimal minPrice))
                 {
-                    query = query.Where(p => Convert.ToInt32(Rating) <= p.Rating).ToList();
+                    query = query.Where(p => Convert.ToDecimal(p.Price) >= minPrice).ToList();
                 }
 
-                if (!string.IsNullOrEmpty(Sellers))
+                if (!string.IsNullOrWhiteSpace(MaxPrice) && decimal.TryParse(MaxPrice, out decimal maxPrice))
                 {
-                    query = query.Where(p => Sellers.Contains(Convert.ToString(p.SellerID))).ToList();
+                    query = query.Where(p => Convert.ToDecimal(p.Price) <= maxPrice).ToList();
                 }
 
-                if (!string.IsNullOrEmpty(SortBy))
+                if (!string.IsNullOrWhiteSpace(Rating) && double.TryParse(Rating, out double rating))
                 {
+                    query = query.Where(p => p.Rating >= rating).ToList();
+                }
 
+                var sellerSet = ParseCsvSet(Sellers);
+                if (sellerSet.Count > 0)
+                {
+                    query = query.Where(p => sellerSet.Contains(Convert.ToString(p.SellerID))).ToList();
+                }
+
+                if (!string.IsNullOrWhiteSpace(SortBy))
+                {
                     switch (SortBy)
                     {
                         case "FiyatArtan":
@@ -506,24 +523,17 @@ namespace eticaret.Controllers
                         case "PuanAzalan":
                             query = query.OrderByDescending(p => p.Rating).ToList();
                             break;
-
                         default:
                             query = query.OrderBy(p => p.Name).ToList();
                             break;
-
                     }
-
-
                 }
-                //query = query.Where(p=> p.isApproved ==true).ToList();
-                query = query.ToList();
 
-                return Json(query.ToList(), JsonRequestBehavior.AllowGet);
-
+                return Json(query, JsonRequestBehavior.AllowGet);
             }
             catch (Exception ex)
             {
-                return Json(new { success = false, message = "Hata oluştu " + ex.Message });
+                return Json(new { success = false, message = "Hata oluştu " + ex.Message }, JsonRequestBehavior.AllowGet);
             }
         }
 
