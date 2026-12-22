@@ -1,0 +1,81 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  e2e:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ankane/setup-sqlserver@v1
+        with:
+          accept-eula: true
+          sqlserver-version: 2022
+
+      - name: Restore database
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force C:\sqltest | Out-Null
+          Copy-Item database.bak C:\sqltest\database.bak
+          icacls C:\sqltest /grant "*S-1-1-0:(OI)(CI)F" /T | Out-Null
+
+          $conn = New-Object System.Data.SqlClient.SqlConnection "Server=localhost;User ID=SA;Password=YourStrong!Passw0rd"
+          $conn.Open()
+          $cmd = $conn.CreateCommand()
+          $cmd.CommandText = "RESTORE FILELISTONLY FROM DISK='C:\sqltest\database.bak'"
+          $table = New-Object System.Data.DataTable
+          $table.Load($cmd.ExecuteReader())
+
+          $i = 0
+          $moves = foreach ($row in $table.Rows) {
+            $i++
+            "MOVE '$($row.LogicalName)' TO 'C:\sqltest\file$i.dat'"
+          }
+          $cmd.CommandText = "RESTORE DATABASE [e-commerce] FROM DISK='C:\sqltest\database.bak' WITH $($moves -join ', ')"
+          $cmd.ExecuteNonQuery() | Out-Null
+          $conn.Close()
+
+      - name: Set connection string (CI only)
+        shell: powershell
+        run: |
+          $path = Join-Path $PWD "Web.config"
+          [xml]$config = Get-Content $path -Raw -Encoding UTF8
+          $config.configuration.connectionStrings.add.connectionString = "Server=localhost;Database=e-commerce;User ID=SA;Password=YourStrong!Passw0rd"
+          $config.Save($path)
+
+      - uses: microsoft/setup-msbuild@v2
+      - uses: nuget/setup-nuget@v2
+
+      - name: Build web app
+        run: |
+          nuget restore eticaret.sln
+          msbuild eticaret.csproj /p:Configuration=Debug
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build tests and install browser
+        run: |
+          dotnet build tests/Eticaret.E2ETests
+          ./tests/Eticaret.E2ETests/bin/Debug/net8.0/playwright.ps1 install chromium
+
+      - name: Run tests
+        env:
+          BASE_URL: http://localhost:58483
+        run: |
+          Start-Process "C:\Program Files\IIS Express\iisexpress.exe" -ArgumentList "/path:`"$PWD`"", "/port:58483"
+          Start-Sleep -Seconds 10
+          Invoke-WebRequest $env:BASE_URL -UseBasicParsing -TimeoutSec 120 | Out-Null
+
+          dotnet test tests/Eticaret.E2ETests --no-build --filter "TestCategory!=KnownBug"
+          $main = $LASTEXITCODE
+
+          Write-Host "--- Known bugs (failures expected) ---"
+          dotnet test tests/Eticaret.E2ETests --no-build --filter "TestCategory=KnownBug"
+          exit $main
